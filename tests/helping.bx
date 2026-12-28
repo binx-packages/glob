@@ -1,0 +1,21 @@
+/*
+  helping: what several tests use.
+*/
+
+// What went wrong: "" when nothing did.
+fn why[T](result: T!) -> String {
+  match result {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+// Whether it failed because of that.
+fn is_about[T](result: T!, text: String) -> Bool {
+  why(result).contains(text)
+}
+
+// Bytes that aren't text.
+fn bytes(list: List[Int]) -> Bytes {
+  Bytes.from_list(list) ?? panic("not bytes")
+}

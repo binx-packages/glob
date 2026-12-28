@@ -1,0 +1,63 @@
+/*
+  Patterns and paths that tools/globs took at random, where Go's doublestar and
+  Rust's globset say the same: so does this package, one pattern at a time and
+  all of them at once.
+*/
+
+import glob
+import fs
+
+fn test_the_same_answers_as_doublestar_and_globset() -> ! {
+  var last = ""
+  var pattern = glob.pattern("")
+  var wrong: List[String] = []
+  for line in fs.lines("tests/data/globs.txt") {
+    let parts = line.split("\t")
+    if parts[0] != last {
+      last = parts[0]
+      pattern = glob.pattern(last)
+    }
+    if pattern.matches(parts[1]) != (parts[2] == "1") {
+      wrong.push(line)
+    }
+  }
+  assert_eq(wrong.slice(0, wrong.len() > 5 ? 5 : wrong.len()), [])
+}
+
+// Fifty patterns in one, each path asked of all of them.
+fn test_many_at_once() -> ! {
+  let lines = fs.lines("tests/data/globs.txt")
+  var texts: List[String] = []
+  var paths: List[String] = []
+  for i in 0..lines.len() {
+    let parts = lines[i].split("\t")
+    if texts.len() == 0 or texts[texts.len() - 1] != parts[0] {
+      texts.push(parts[0])
+    }
+    paths.push(parts[1])
+    if texts.len() == 50 {
+      compare(texts, paths)
+      texts = []
+      paths = []
+    }
+  }
+}
+
+fn compare(texts: List[String], paths: List[String]) -> ! {
+  let all = glob.patterns(texts)
+  var each: List[glob.Pattern] = []
+  for text in texts {
+    each.push(glob.pattern(text))
+  }
+  for i in 0..paths.len() / 8 {
+    let path = paths[i * 8]
+    var expected: List[Int] = []
+    for k in 0..texts.len() {
+      if each[k].matches(path) {
+        expected.push(k)
+      }
+    }
+    assert_eq(all.which(path), expected)
+    assert_eq(all.matches(path), expected.len() > 0)
+  }
+}

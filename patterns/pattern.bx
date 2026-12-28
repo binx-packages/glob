@@ -1,0 +1,205 @@
+/*
+  pattern: one pattern, or many at once.
+
+  In this file:
+    Pattern      one text, as `*.bx`
+    Patterns     many: does one match, and which?
+    escape       a text as a pattern that matches only this text
+*/
+
+import patterns.machine.{Machine}
+import patterns.reading.{Matching}
+
+// ================================================================ Pattern
+
+// A pattern in two: "src/app/**/*.bx" is "src/app" and "**/*.bx".
+type Split {
+  folder: String // "" when a sign is in the first name, "/" for "/*"
+  rest: String   // still a pattern
+}
+
+type Pattern {
+  private text: String
+  private how: Matching
+  private machine: Machine
+
+  // Whether the whole path matches: `*.bx` is main.bx, and not src/main.bx.
+  fn matches(self, path: String) -> Bool {
+    self.machine.matches(path)
+  }
+
+  // Whether something inside this folder could match: to look at a disk only
+  // where it's worth it.
+  fn could_be_in(self, folder: String) -> Bool {
+    self.machine.goes_on("{folder}/".to_bytes(), 0)
+  }
+
+  // The only text that it matches, when it has no star, question mark, set or
+  // braces: "a*b" for `a\*b`. Else none.
+  fn plain_text(self) -> String? {
+    if reading.plain(self.text, self.how) < self.text.len() {
+      return none
+    }
+    unescaped(self.text, self.how)
+  }
+
+  // The folder that is written out, where a search can start, and the rest: what
+  // it matches is `folder`, then a `/`, then something that `rest` matches.
+  fn split(self) -> Split {
+    let plain = reading.plain(self.text, self.how)
+    var end = -1 // of the folder
+    var rest = 0
+    var i = 0
+    while i < plain {
+      let from = i
+      if self.text.byte(i) == 92 and self.how.escapes {
+        i += 1
+      }
+      if self.text.byte(i) == 47 {
+        end = from
+        rest = i + 1
+      }
+      i += 1
+    }
+    if end < 0 {
+      return Split("", self.text)
+    }
+    let folder = unescaped(self.text.slice(0, end), self.how)
+    Split(folder ?: "/", self.text.slice(rest, self.text.len()))
+  }
+
+  // The text that it was read from.
+  fn to_text(self) -> String {
+    self.text
+  }
+}
+
+fn pattern(text: String, how: Matching) -> Pattern! {
+  let parts = reading.parts(text, how)
+  let p = reading.add(machine.program(), reading.Line(0, parts, how))
+  Pattern(text, how, machine.machine(p, p.at, how.table))
+}
+
+// The text as a pattern that matches only this text: `a*` becomes `a\*`.
+fn escape(text: String) -> String {
+  var out: List[Byte] = []
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    match b {
+      42, 63, 91, 92, 93, 123, 125 -> out.push(92) // * ? [ \ ] { }
+      _ -> {}
+    }
+    out.push(b)
+  }
+  out.to_bytes().to_string() ?? text
+}
+
+// A pattern without signs, as the text that it matches.
+private fn unescaped(text: String, how: Matching) -> String {
+  if not how.escapes or not text.contains("\\") {
+    return text
+  }
+  var out: List[Byte] = []
+  var i = 0
+  while i < text.len() {
+    if text.byte(i) == 92 {
+      i += 1
+    }
+    out.push(text.byte(i))
+    i += 1
+  }
+  out.to_bytes().to_string() ?? text
+}
+
+// ================================================================ Patterns
+
+type Patterns {
+  // One for all of them when its table isn't too large. Else those that end as
+  // ".bx" are apart, by that ending: a path is asked about its own, and `others`.
+  private others: List[Machine]
+  private by_ending: Map[String, List[Machine]]
+  private all: List[Machine]
+
+  // Whether one of them matches the whole path.
+  fn matches(self, path: String) -> Bool {
+    for m in self.others {
+      if m.matches(path) {
+        return true
+      }
+    }
+    for m in self.of_its_ending(path) {
+      if m.matches(path) {
+        return true
+      }
+    }
+    false
+  }
+
+  private fn of_its_ending(self, path: String) -> List[Machine] {
+    if self.by_ending.len() == 0 {
+      return []
+    }
+    var i = path.len() - 1
+    while i > 0 and path.byte(i) != 46 {
+      i -= 1
+    }
+    i < 0 ? [] : self.by_ending[path.slice(i, path.len())] ?? []
+  }
+
+  // The places in the list, from 0, of all that match, in order.
+  fn which(self, path: String) -> List[Int] {
+    let bytes = path.to_bytes()
+    var out: List[Int] = []
+    for list in [self.others, self.of_its_ending(path)] {
+      for m in list {
+        for id in m.all(bytes, 0) {
+          out.push(id)
+        }
+      }
+    }
+    out.sort()
+    out
+  }
+
+  fn could_be_in(self, folder: String) -> Bool {
+    let bytes = "{folder}/".to_bytes()
+    for m in self.all {
+      if m.goes_on(bytes, 0) {
+        return true
+      }
+    }
+    false
+  }
+}
+
+fn patterns(texts: List[String], how: Matching) -> Patterns! {
+  var lines: List[reading.Line] = []
+  for text in texts {
+    lines.push(reading.Line(lines.len(), reading.parts(text, how), how))
+  }
+  let together = reading.machines(lines, how.table, 0)
+  if lines.len() < 2 or together[0].has_table() {
+    return Patterns(together, {}, together)
+  }
+
+  var groups: Map[String, List[reading.Line]] = {}
+  for line in lines {
+    let end = how.any_case ? "" : reading.ending(line.parts)
+    var group = groups[end] ?? []
+    group.push(line)
+    groups[end] = group
+  }
+  var out = Patterns([], {}, [])
+  for end in groups.keys() {
+    let own = reading.machines(groups[end] ?? [], how.table, reading.TRIES)
+    if end == "" {
+      out.others = own
+    } else {
+      out.by_ending[end] = own
+    }
+    for m in own {
+      out.all.push(m)
+    }
+  }
+  out
+}

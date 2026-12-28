@@ -1,0 +1,73 @@
+/*
+  What bench/go and bench/rust do too, one line for each: the work, the package,
+  the time, and a count that must be the same.
+
+    binx run speed.bx FOLDER-OF-paths.py
+*/
+
+import fs
+import glob
+import os
+import time
+
+// The best of several times, for so many things.
+fn timed(what: String, times: Int, things: Int, work: fn() -> Int!) -> ! {
+  var best = 1_000_000_000_000
+  var count = 0
+  for _i in 0..times {
+    let start = time.now_ns()
+    count = work()
+    let took = time.now_ns() - start
+    best = took < best ? took : best
+  }
+  print("{what}|glob|{best.to_float() / things.to_float()}|{count}")
+}
+
+fn each(what: String, paths: List[String], ask: fn(String) -> Bool) -> ! {
+  timed("{what} (ns a path)", 5, paths.len(), fn() -> Int! {
+    var count = 0
+    for path in paths {
+      if ask(path) {
+        count += 1
+      }
+    }
+    count
+  })
+}
+
+fn main() -> ! {
+  let folder = os.args()[0]
+  let paths = fs.lines("{folder}/paths.txt")
+  let texts = fs.lines("{folder}/patterns.txt")
+  let lines = fs.read("{folder}/rules.txt")
+  let long = "**/order*/*_\{tax,mail\}[0-9].bx"
+
+  let one = glob.pattern(long)
+  each("one pattern", paths, fn(p) => one.matches(p))
+  let short = glob.pattern("**/*.bx")
+  each("`**/*.bx`", paths, fn(p) => short.matches(p))
+  let many = glob.patterns(texts)
+  each("100 patterns, does one match", paths, fn(p) => many.matches(p))
+  timed("100 patterns, which match (ns a path)", 5, paths.len(), fn() -> Int! {
+    var count = 0
+    for path in paths {
+      count += many.which(path).len()
+    }
+    count
+  })
+  let rules = glob.rules(lines)
+  each("a .gitignore of 38 rules", paths, fn(p) => rules.ignores(p))
+
+  timed("reading one pattern (µs)", 50, 1_000, fn() -> Int! {
+    let _ = glob.pattern(long)
+    0
+  })
+  timed("reading 100 patterns (µs)", 10, 1_000, fn() -> Int! {
+    let _ = glob.patterns(texts)
+    0
+  })
+  timed("reading the .gitignore (µs)", 10, 1_000, fn() -> Int! {
+    let _ = glob.rules(lines)
+    0
+  })
+}

@@ -1,0 +1,13 @@
+glob, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+patterns/cases.bx, which letters are each other's capitals, was made from the
+Unicode Character Database, copyright Unicode, Inc., under the Unicode License:
+https://www.unicode.org/license.txt
+
+Used by the tests only, and made by programs in tools/: tests/data/git.txt holds
+what Git 2.39.1 answers about random trees, and tests/data/globs.txt what the Go
+package doublestar 4.10 and the Rust crate globset 0.4 both answer about random
+patterns. No code of these is in this product.

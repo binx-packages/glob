@@ -1,0 +1,61 @@
+/*
+  glob: patterns for paths, and the rules of .gitignore, for BinX.
+
+    import glob
+
+    glob.matches("src/*.bx", "src/main.bx")?             // true
+
+    let images = glob.patterns(["*.png", "*.{jpg,jpeg}"])?     // kept, for many paths
+    images.matches("bagel.jpg")                          // true
+    images.which("bagel.jpg")                            // [1]
+
+    let rules = glob.rules("*.log\n!keep.log\n/build/")
+    rules.ignores("build/app")                           // true, as git says
+
+  Only texts: nothing here looks at a disk, and the package needs no permission.
+  The package `files` finds the files that match.
+
+  This file is the door. Patterns are in patterns/, .gitignore in ignoring/.
+*/
+
+export ignoring.line.{Rule}
+export ignoring.rules.{Decision, Level, Reading, Rules, Verdict, decide, verdict}
+export patterns.pattern.{Pattern, Patterns, Split, escape}
+export patterns.reading.{Matching}
+
+// ================================================================ patterns
+
+// Whether a path matches: matches("src/**/*.bx", "src/a/b.bx"). For more than one
+// path, keep a `pattern`.
+fn matches(pattern_: String, path: String) -> Bool! {
+  pattern(pattern_)?.matches(path)
+}
+
+fn pattern(text: String) -> Pattern! {
+  pattern.pattern(text, Matching())
+}
+
+fn pattern_with(text: String, how: Matching) -> Pattern! {
+  pattern.pattern(text, how)
+}
+
+// Many at once: a hundred take about three times as long as one.
+fn patterns(texts: List[String]) -> Patterns! {
+  pattern.patterns(texts, Matching())
+}
+
+fn patterns_with(texts: List[String], how: Matching) -> Patterns! {
+  pattern.patterns(texts, how)
+}
+
+// ================================================================ .gitignore
+
+// The rules of a text written as .gitignore.
+fn rules(text: String) -> Rules {
+  rules.read(text.to_bytes(), Reading())
+}
+
+// Of a file as it is, which doesn't have to be UTF-8.
+fn rules_with(text: Bytes, how: Reading) -> Rules {
+  rules.read(text, how)
+}

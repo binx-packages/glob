@@ -1,0 +1,6 @@
+{
+  "name": "glob_bench",
+  "dependencies": {
+    "glob": ".."
+  }
+}

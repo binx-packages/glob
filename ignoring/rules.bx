@@ -1,0 +1,211 @@
+/*
+  rules: a whole .gitignore, or any file written the same way.
+
+    let r = glob.rules("*.log\n!keep.log\n/build/")
+    r.ignores("a/b.log")        // true
+    r.ignores("build/x/y")      // true: it's in a folder that is ignored
+
+  Of all the lines that match a path, the last one decides. The lines without a
+  `/` look at the name alone, the others at the whole path: each kind is one
+  table or a few (patterns/machine.bx), so a path is read twice at most, however
+  many lines there are.
+*/
+
+import ignoring.line.{Rule}
+import patterns.machine.{Machine}
+import patterns.reading.{Matching, TRIES}
+
+// How rules are read.
+type Reading {
+  // a to z also match A to Z, as git does on Windows and macOS (core.ignorecase).
+  any_case: Bool = false
+
+  // The memory of one table, in numbers of 8 bytes. A long file has several.
+  table: Int = 65_536
+}
+
+type Rules {
+  private list: List[Rule]
+  private names: List[Machine]
+  private paths: List[Machine]
+
+  // Whether this path is ignored, itself or with a folder above it. Paths start
+  // where the rules are: "src/main.bx". A folder ends with a `/`: "build/".
+  fn ignores(self, path: String) -> Bool {
+    let n = self.found(path)
+    n > 0 and not self.list[n - 1].keeps
+  }
+
+  // The rule that decides for this path; one that starts with `!` when it's kept
+  // because of it. None when no rule is about it.
+  fn why(self, path: String) -> Rule? {
+    let n = self.found(path)
+    if n == 0 {
+      return none
+    }
+    self.list[n - 1]
+  }
+
+  // Every line that is a rule, in order.
+  fn all(self) -> List[Rule] {
+    self.list
+  }
+
+  // Its number, from 1.
+  private fn found(self, path: String) -> Int {
+    let folder = path.ends_with("/")
+    let bytes = (folder ? path.slice(0, path.len() - 1) : path).to_bytes()
+
+    // What is in an ignored folder can't come back: git doesn't look inside. The
+    // paths are asked once about all the folders, and not again from the start
+    // for each, or a long path would take a time that grows with its square.
+    var above: List[Int] = []
+    for m in self.names {
+      above = larger(above, m.names(bytes))
+    }
+    for m in self.paths {
+      above = larger(above, m.folders(bytes))
+    }
+    for n in above {
+      if n > 0 and not self.list[n - 1].keeps {
+        return n
+      }
+    }
+    self.last(bytes, 0, name_at(bytes), folder)
+  }
+
+  // The last rule that matches, from 1; 0 for none. The folder of the rules ends
+  // at `from` in the path, and the name starts at `name`.
+  fn last(self, path: Bytes, from: Int, name: Int, folder: Bool) -> Int {
+    var out = 0
+    for m in self.names {
+      let n = m.last(path, name, folder)
+      if n > out {
+        out = n
+      }
+    }
+    for m in self.paths {
+      let n = m.last(path, from, folder)
+      if n > out {
+        out = n
+      }
+    }
+    out
+  }
+}
+
+// Of two numbers for each folder, the larger one. A list may be shorter: the rest
+// is 0.
+private fn larger(a: List[Int], b: List[Int]) -> List[Int] {
+  if a.len() < b.len() {
+    return larger(b, a)
+  }
+  var out = a
+  for i in 0..b.len() {
+    if b[i] > out[i] {
+      out[i] = b[i]
+    }
+  }
+  out
+}
+
+private fn name_at(path: Bytes) -> Int {
+  var i = path.len()
+  while i > 0 and path.byte(i - 1) != 47 {
+    i -= 1
+  }
+  i
+}
+
+// The rules of a text, which git reads as bytes.
+fn read(text: Bytes, how: Reading) -> Rules {
+  var list: List[Rule] = []
+  var names: List[reading.Line] = []
+  var paths: List[reading.Line] = []
+  let matching = Matching(any_case: how.any_case)
+
+  // Some editors put these three bytes before the text.
+  var at = text.len() >= 3 and text.byte(0) == 0xEF and text.byte(1) == 0xBB and text.byte(2) == 0xBF ? 3 : 0
+  var number = 0
+  while at < text.len() {
+    var end = at
+    while end < text.len() and text.byte(end) != 10 {
+      end += 1
+    }
+    let to = end > at and text.byte(end - 1) == 13 ? end - 1 : end
+    number += 1
+    match line.read(text.slice(at, to), number, how.any_case) {
+      some(l) -> {
+        if not l.never {
+          let one = reading.Line(list.len(), l.parts, matching, l.folder_only, true)
+          if l.by_name {
+            names.push(one)
+          } else {
+            paths.push(one)
+          }
+        }
+        list.push(l.rule)
+      }
+      none -> {}
+    }
+    at = end + 1
+  }
+  Rules(list, reading.machines(names, how.table, TRIES), reading.machines(paths, how.table, TRIES))
+}
+
+// ================================================================ several files
+
+/*
+  For a program that goes through folders by itself: the files with rules that
+  count for a path, from the top folder down. Git asks the nearest one first: what
+  it says goes before what those above say.
+*/
+type Level {
+  file: Bytes // where the rules are written: for you, nothing here looks at it
+  from: Int   // its folder: so many bytes at the start of a path aren't its own
+  rules: Rules
+}
+
+type Verdict {
+  file: Bytes
+  rule: Rule
+}
+
+enum Decision {
+  Ignored = "ignored"
+  Kept = "kept"       // by a rule with a `!`
+  Unsaid = "unsaid"   // no rule is about it
+}
+
+// The nearest rule about this path. The folders above it aren't looked at: ask
+// about each on the way down, and don't go into an ignored one. `folder`: whether
+// it's one, and it has no `/` at the end here.
+fn verdict(levels: List[Level], path: Bytes, folder: Bool) -> Verdict? {
+  let name = name_at(path)
+  var i = levels.len() - 1
+  while i >= 0 {
+    let n = levels[i].rules.last(path, levels[i].from, name, folder)
+    if n > 0 {
+      return Verdict(levels[i].file, levels[i].rules.list[n - 1])
+    }
+    i -= 1
+  }
+  none
+}
+
+// The same, only what it says: quicker, for many paths.
+fn decide(levels: List[Level], path: Bytes, folder: Bool) -> Decision {
+  var i = levels.len() - 1
+  if i < 0 {
+    return Unsaid
+  }
+  let name = name_at(path)
+  while i >= 0 {
+    let n = levels[i].rules.last(path, levels[i].from, name, folder)
+    if n > 0 {
+      return levels[i].rules.list[n - 1].keeps ? Kept : Ignored
+    }
+    i -= 1
+  }
+  Unsaid
+}

@@ -1,0 +1,299 @@
+/*
+  line: one line of a .gitignore, read exactly as git reads it (dir.c and
+  wildmatch.c of git 2.x, their odd corners too: tests/git_test.bx compares).
+
+    build/        a folder named build, however deep
+    /build        build beside this file, a file or a folder
+    *.log         every file that ends so
+    !keep.log     but not this one
+    a/**\/b       a/b, a/x/b, a/x/y/b (without the backslash here)
+
+  Git looks at bytes, not at letters: `?` is one byte, so it isn't an é.
+*/
+
+import patterns.reading.{Part}
+
+type Rule {
+  text: String        // as it's written: "*.log"
+  line: Int           // from 1
+  keeps: Bool = false // it starts with `!`: what it matches isn't ignored
+}
+
+// The same rule as it's matched.
+type Line {
+  rule: Rule
+  folder_only: Bool = false
+  by_name: Bool = false // without a `/` in it: compared with the name alone
+  parts: List[Part] = []
+  never: Bool = false // git can't read it, so it matches nothing
+}
+
+// The rule of a line, or none for a comment and an empty one.
+fn read(line: Bytes, number: Int, any_case: Bool) -> Line? {
+  let end = without_spaces(line)
+  if end == 0 or line.byte(0) == 35 {
+    return none
+  }
+  var from = 0
+  var out = Line(Rule(shown(line.slice(0, end)), number))
+  if line.byte(0) == 33 {
+    out.rule.keeps = true
+    from = 1
+  }
+  var to = end
+  if to > from and line.byte(to - 1) == 47 {
+    to -= 1
+    out.folder_only = true
+  }
+  let pattern = line.slice(from, to)
+  out.by_name = slash_in(pattern) < 0
+  let start = not out.by_name and pattern.byte(0) == 47 ? 1 : 0
+  let r = parts_of(pattern.slice(start, pattern.len()), any_case)
+  out.parts = r.parts
+  out.never = r.never
+  out
+}
+
+// Where the line ends without its last spaces: one with a \ before it stays.
+private fn without_spaces(line: Bytes) -> Int {
+  var i = 0
+  var space = -1
+  while i < line.len() {
+    let b = line.byte(i)
+    if b == 32 {
+      if space < 0 {
+        space = i
+      }
+    } else {
+      space = -1
+      if b == 92 {
+        if i + 1 == line.len() {
+          return line.len()
+        }
+        i += 1
+      }
+    }
+    i += 1
+  }
+  space < 0 ? line.len() : space
+}
+
+private fn slash_in(b: Bytes) -> Int {
+  for i in 0..b.len() {
+    if b.byte(i) == 47 {
+      return i
+    }
+  }
+  -1
+}
+
+private type Read {
+  parts: List[Part] = []
+  never: Bool = false
+}
+
+private fn special(b: Int) -> Bool {
+  b == 42 or b == 63 or b == 91 or b == 92
+}
+
+private fn parts_of(p: Bytes, any_case: Bool) -> Read {
+  var out: List[Part] = []
+
+  // Git compares the plain start by itself, and the rest as a new pattern: so
+  // `foo**/bar` is foo, then `**/bar`.
+  var i = 0
+  while i < p.len() and not special(p.byte(i)) {
+    out.push(reading.Letter(p.byte(i)))
+    i += 1
+  }
+  let start = i
+
+  while i < p.len() {
+    let b = p.byte(i)
+    if b == 42 {
+      let before = i - 1
+      var stars = 0
+      while i < p.len() and p.byte(i) == 42 {
+        stars += 1
+        i += 1
+      }
+      let free = before < start or p.byte(before) == 47
+      let slash = i < p.len() and p.byte(i) == 47
+      let hidden_slash = i + 1 < p.len() and p.byte(i) == 92 and p.byte(i + 1) == 47
+      if stars == 1 or not free or not (slash or hidden_slash or i == p.len()) {
+        out.push(reading.Star)
+      } else if slash {
+        out.push(reading.Folders)
+        i += 1
+      } else {
+        out.push(reading.Everything)
+      }
+    } else if b == 63 {
+      out.push(reading.One)
+      i += 1
+    } else if b == 91 {
+      let s = set(p, i, any_case)
+      if s.end < 0 {
+        return Read(never: true)
+      }
+      out.push(reading.OneOf(s.ranges, false))
+      i = s.end
+    } else {
+      if b == 92 {
+        i += 1
+        if i == p.len() {
+          return Read(never: true)
+        }
+      }
+      out.push(reading.Letter(p.byte(i)))
+      i += 1
+    }
+  }
+  Read(out)
+}
+
+private type GitSet {
+  ranges: List[Int] = []
+  end: Int = -1 // after the `]`; -1 when there is none
+}
+
+// The set that starts at `from`: the bytes that git finds in it.
+private fn set(p: Bytes, from: Int, any_case: Bool) -> GitSet {
+  var in_it: List[Bool] = List.filled(256, false)
+  var i = from + 1
+  let negated = i < p.len() and (p.byte(i) == 33 or p.byte(i) == 94)
+  if negated {
+    i += 1
+  }
+  var before = 0
+  var first = true
+  while true {
+    if i >= p.len() {
+      return GitSet()
+    }
+    var c = p.byte(i)
+    if c == 93 and not first {
+      i += 1
+      break
+    }
+    first = false
+    if c == 92 {
+      i += 1
+      if i >= p.len() {
+        return GitSet()
+      }
+      c = p.byte(i)
+      in_it[c] = true
+    } else if c == 45 and before > 0 and i + 1 < p.len() and p.byte(i + 1) != 93 {
+      i += 1
+      c = p.byte(i)
+      if c == 92 {
+        i += 1
+        if i >= p.len() {
+          return GitSet()
+        }
+        c = p.byte(i)
+      }
+      for b in before..c + 1 {
+        in_it[b] = true
+        if any_case and b >= 65 and b <= 90 {
+          in_it[b + 32] = true
+        }
+      }
+      c = 0
+    } else if c == 91 and i + 1 < p.len() and p.byte(i + 1) == 58 {
+      // [:alpha:], or else a plain `[`.
+      var end = i + 2
+      while end < p.len() and p.byte(end) != 93 {
+        end += 1
+      }
+      if end >= p.len() {
+        return GitSet()
+      }
+      if end - i - 3 < 0 or p.byte(end - 1) != 58 {
+        in_it[91] = true
+      } else {
+        let class = shown(p.slice(i + 2, end - 1))
+        if not CLASSES.contains(class) {
+          return GitSet()
+        }
+        for b in 0..128 {
+          if in_class(class, b) or (any_case and class == "upper" and in_class("lower", b)) {
+            in_it[b] = true
+          }
+        }
+        i = end
+        c = 0
+      }
+    } else {
+      in_it[c] = true
+    }
+    before = c
+    i += 1
+  }
+
+  var ranges: List[Int] = []
+  for b in 1..256 {
+    // Git makes the letter of the path small, and not the one of the pattern:
+    // so [A] finds nothing there when capitals don't count.
+    let small = any_case and b >= 65 and b <= 90 ? b + 32 : b
+    if in_it[small] != negated and b != 47 {
+      ranges.push(b)
+      ranges.push(b)
+    }
+  }
+  GitSet(ranges, i)
+}
+
+let CLASSES = [
+  "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "xdigit"
+]
+
+private fn in_class(class: String, b: Int) -> Bool {
+  let digit = b >= 48 and b <= 57
+  let lower = b >= 97 and b <= 122
+  let upper = b >= 65 and b <= 90
+  let graph = b > 32 and b < 127
+  match class {
+    "alnum" -> digit or lower or upper
+    "alpha" -> lower or upper
+    "blank" -> b == 32 or b == 9
+    "cntrl" -> b < 32 or b == 127
+    "digit" -> digit
+    "graph" -> graph
+    "lower" -> lower
+    "print" -> graph or b == 32
+    "punct" -> graph and not digit and not lower and not upper
+    "space" -> b == 32 or (b >= 9 and b <= 13)
+    "upper" -> upper
+    _ -> digit or (b >= 97 and b <= 102) or (b >= 65 and b <= 70)
+  }
+}
+
+// A line as text for people: a byte that isn't UTF-8 becomes �.
+private fn shown(path: Bytes) -> String {
+  match path.to_string() {
+    some(text) -> text
+    none -> {
+      var out: List[String] = []
+      var from = 0
+      while from < path.len() {
+        var letter = "�"
+        var size = 1
+        for n in 1..5 {
+          match path.slice(from, from + n > path.len() ? path.len() : from + n).to_string() {
+            some(s) -> {
+              letter = s
+              size = s.len()
+              break
+            }
+            none -> {}
+          }
+        }
+        out.push(letter)
+        from += size
+      }
+      out.join("")
+    }
+  }
+}

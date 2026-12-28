@@ -1,0 +1,13 @@
+[package]
+name = "globbench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+globset = "=0.4.22"
+ignore = "=0.4.35"
+
+[profile.release]
+lto = true
+codegen-units = 1

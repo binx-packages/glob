@@ -1,0 +1,676 @@
+/*
+  reading: from the text of a pattern to the graph that machine.bx follows.
+
+    parts(text)     the text, cut in parts: a letter, a star, a set, {a,b}
+    write(...)      the parts as a graph, built from the end
+
+  The rules are in the README, under "Patterns".
+*/
+
+import patterns.cases
+import patterns.machine.{ANY, BYTE, NO_SLASH, DONE, Machine, SET, SPLIT}
+
+// How a pattern is read.
+type Matching {
+  // `readme*` is also README.md.
+  any_case: Bool = false
+
+  // `*`, `?` and sets also match a `/`: `*.bx` is then every one, however deep.
+  star_crosses_folders: Bool = false
+
+  // `*`, `?`, `**` and sets leave out the names that start with a dot, as a
+  // shell does: `.*` finds those.
+  hidden_by_name: Bool = false
+
+  // `{a,b}` is one or the other. Without it, braces are plain letters.
+  braces: Bool = true
+
+  // `\*` is a star. Without it, a backslash is a plain letter.
+  escapes: Bool = true
+
+  // A longer pattern is refused.
+  longest: Int = 10_000
+
+  // So many braces may be inside each other.
+  deepest: Int = 20
+
+  // The memory of a pattern's table, in numbers of 8 bytes. A pattern that
+  // needs more is matched without one, more slowly.
+  table: Int = 65_536
+}
+
+// The last letter of Unicode.
+let LAST = 0x10FFFF
+
+enum Part {
+  Letter(code: Int)
+  One                                  // ?
+  Star
+  Folders                              // **/
+  Inside                               // ** at the end
+  Everything                           // the same, and nothing at all
+  OneOf(ranges: List[Int], not_: Bool) // low, high, low, high...
+  Either(ways: List[List[Part]])
+}
+
+// ================================================================ the parts
+
+// The code of the letter at `i`, and how many bytes it has.
+private fn code_at(text: String, i: Int) -> Int {
+  let a = text.byte(i)
+  if a < 0x80 {
+    return a
+  }
+  if a < 0xE0 {
+    return (a & 31) << 6 | (text.byte(i + 1) & 63)
+  }
+  if a < 0xF0 {
+    return (a & 15) << 12 | (text.byte(i + 1) & 63) << 6 | (text.byte(i + 2) & 63)
+  }
+  (a & 7) << 18 | (text.byte(i + 1) & 63) << 12 | (text.byte(i + 2) & 63) << 6 | (text.byte(i + 3) & 63)
+}
+
+private fn size_of(code: Int) -> Int {
+  if code < 0x80 {
+    return 1
+  }
+  if code < 0x800 {
+    return 2
+  }
+  code < 0x10000 ? 3 : 4
+}
+
+private type Reader {
+  text: String
+  how: Matching
+  at: Int = 0
+  wrong: String = ""
+
+  // What the last call read.
+  parts: List[Part] = []
+  ways: List[List[Part]] = []
+  code: Int = 0
+  ranges: List[Int] = []
+  not_: Bool = false
+
+  fn here(self, letter: Int) -> Bool {
+    self.at < self.text.len() and self.text.byte(self.at) == letter
+  }
+
+  // One letter of the text, to `code`.
+  var fn letter(self) {
+    self.code = code_at(self.text, self.at)
+    self.at += size_of(self.code)
+  }
+
+  // What follows a backslash, to `code`.
+  var fn escaped(self) {
+    if self.at >= self.text.len() {
+      self.wrong = "it ends with a \\: write \\\\ for the letter itself"
+      return
+    }
+    self.letter()
+  }
+
+  // Up to the end, or in braces up to `,` or `}`. `first`: a name starts here.
+  var fn sequence(self, deep: Int, first: Bool) {
+    var out: List[Part] = []
+    var start = first
+    while self.at < self.text.len() and self.wrong == "" {
+      let was_start = start
+      start = false
+      self.letter()
+      let c = self.code
+      if c == 42 {
+        var stars = 1
+        while self.here(42) {
+          stars += 1
+          self.at += 1
+        }
+        let ends = self.at == self.text.len() or (deep > 0 and (self.here(44) or self.here(125)))
+        if stars == 2 and was_start and self.here(47) {
+          self.at += 1
+          start = true
+          out.push(Folders)
+        } else {
+          out.push(stars == 2 and was_start and ends ? Inside : Star)
+        }
+      } else if c == 63 {
+        out.push(One)
+      } else if c == 91 {
+        self.set()
+        out.push(OneOf(self.ranges, self.not_))
+      } else if c == 123 and self.how.braces {
+        self.choices(deep + 1, was_start)
+        out.push(Either(self.ways))
+      } else if deep > 0 and (c == 44 or c == 125) {
+        self.at -= 1
+        break
+      } else if c == 125 and self.how.braces {
+        self.wrong = "it has a \} without its \{: write \\\} for the letter itself"
+      } else {
+        if c == 92 and self.how.escapes {
+          self.escaped()
+        }
+        start = self.code == 47
+        out.push(Letter(self.code))
+      }
+    }
+    self.parts = out
+  }
+
+  // After a `{`: what is between the commas, up to the `}`.
+  var fn choices(self, deep: Int, first: Bool) {
+    var out: List[List[Part]] = []
+    if deep > self.how.deepest {
+      self.wrong = "it has more than {self.how.deepest} braces inside each other"
+      return
+    }
+    while self.wrong == "" {
+      self.sequence(deep, first)
+      out.push(self.parts)
+      if self.at >= self.text.len() {
+        self.wrong = self.wrong ?: "it has a \{ without its \}: write \\\{ for the letter itself"
+        break
+      }
+      self.at += 1
+      if self.text.byte(self.at - 1) == 125 {
+        break
+      }
+    }
+    self.ways = out
+  }
+
+  // After a `[`: the letters up to the `]`, to `ranges`.
+  var fn set(self) {
+    let from = self.at
+    self.ranges = []
+    self.not_ = self.here(33) or self.here(94)
+    if self.not_ {
+      self.at += 1
+    }
+    let first = self.at
+    while self.wrong == "" {
+      if self.at >= self.text.len() {
+        self.wrong = "it has a [ without its ]: write \\[ for the letter itself"
+        return
+      }
+      if self.here(93) and self.at > first {
+        self.at += 1
+        return
+      }
+      self.set_letter()
+      let low = self.code
+      var high = low
+      let dash = self.here(45) and self.at + 1 < self.text.len() and self.text.byte(self.at + 1) != 93
+      if dash and self.wrong == "" {
+        self.at += 1
+        self.set_letter()
+        high = self.code
+        if high < low and self.wrong == "" {
+          self.wrong = "the range in {self.text.slice(from - 1, self.at)} goes backwards"
+        }
+      }
+      self.ranges.push(low)
+      self.ranges.push(high)
+    }
+  }
+
+  var fn set_letter(self) {
+    self.letter()
+    if self.code == 92 and self.how.escapes {
+      self.escaped()
+    }
+  }
+}
+
+fn parts(text: String, how: Matching) -> List[Part]! {
+  if text.len() > how.longest {
+    return Invalid("a pattern of {text.len()} bytes: the longest is {how.longest}")
+  }
+  var r = Reader(text, how)
+  r.sequence(0, true)
+  if r.wrong != "" {
+    return Invalid("the pattern \"{text}\" can't be read: {r.wrong}")
+  }
+  r.parts
+}
+
+// How many bytes at the start of a pattern stand for themselves: up to the first
+// star, question mark, set or brace.
+fn plain(text: String, how: Matching) -> Int {
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b == 42 or b == 63 or b == 91 or (b == 123 and how.braces) {
+      return i
+    }
+    i += b == 92 and how.escapes ? 2 : 1
+  }
+  text.len()
+}
+
+// ================================================================ the graph
+
+/*
+  Where a part goes on. With `hidden_by_name`, a dot at the start of a name isn't
+  found by a star, so there are three places to go on:
+
+    mid      in the middle of a name
+    first    a name starts here
+    empty    a name starts here, and a star before it stood for nothing: here
+             even a dot that is written doesn't count, as `*.txt` isn't ".txt"
+
+  Without that setting the three are the same. -1: nothing can match there.
+*/
+type Next {
+  mid: Int
+  first: Int
+  empty: Int // only this one can be -1
+}
+
+type Writer {
+  p: machine.Program
+  how: Matching
+  bytes: Bool // each part is about one byte, as in git, and not about a letter
+  next: Next
+
+  // The parts, then `self.next`, which becomes where they start.
+  var fn sequence(self, parts: List[Part]) {
+    var i = parts.len() - 1
+    while i >= 0 {
+      match parts[i] {
+        Letter(code) -> self.letter(code)
+        One -> self.a_set([0, LAST])
+        OneOf(ranges, not_) -> self.a_set(not_ ? others(self.cased(ranges)) : self.cased(ranges))
+        Star -> self.star()
+        Folders -> self.folders()
+        Inside -> self.inside()
+        Everything -> self.everything()
+        Either(ways) -> self.either(ways)
+      }
+      i -= 1
+    }
+  }
+
+  var fn letter(self, code: Int) {
+    let to = code == 47 ? self.next.first : self.next.mid
+    let twin = self.how.any_case and (code < 0x80 or not self.bytes) ? cases.other(code) : code
+    self.spell(code, to)
+    if twin != code {
+      let at = self.p.at
+      self.spell(twin, to)
+      self.p.either(at, self.p.at)
+    }
+    let at = self.p.at
+    self.next = Next(at, at, code == 46 and self.how.hidden_by_name ? -1 : at)
+  }
+
+  // The bytes of one letter, then `to`; where they start goes to `p.at`.
+  private var fn spell(self, code: Int, to: Int) {
+    self.p.at = to
+    for b in self.bytes ? [code] : backwards(code) {
+      self.p.node(BYTE, b, self.p.at)
+    }
+  }
+
+  // One letter of these ranges.
+  var fn a_set(self, ranges: List[Int]) {
+    let to = self.next.mid
+    let open = self.how.star_crosses_folders ? ranges : without(ranges, 47)
+    self.one_of(open, to)
+    let at = self.p.at
+    self.next = Next(at, at, at)
+    if self.how.hidden_by_name {
+      self.one_of(without(open, 46), to)
+      self.next = Next(at, self.p.at, self.p.at)
+    }
+  }
+
+  // The same letters in both cases.
+  private fn cased(self, ranges: List[Int]) -> List[Int] {
+    self.how.any_case and not self.bytes ? cases.both(ranges) : ranges
+  }
+
+  // One letter of these ranges, then `to`; where it starts goes to `p.at`.
+  private var fn one_of(self, ranges: List[Int], to: Int) {
+    let sorted = joined(ranges)
+    let most = self.bytes ? 0xFF : 0x7F
+    var at = -1
+
+    // Those of one byte are a set.
+    var bytes: List[Int] = List.filled(256, 0)
+    var name = "letters"
+    for i in 0..sorted.len() / 2 {
+      let low = sorted[i * 2]
+      let high = sorted[i * 2 + 1] < most ? sorted[i * 2 + 1] : most
+      if low <= high {
+        name += " {low}-{high}"
+      }
+      for b in low..high + 1 {
+        bytes[b] = 1
+      }
+    }
+    if name != "letters" {
+      self.p.set(name, bytes)
+      self.p.node(SET, self.p.at, to)
+      at = self.p.at
+    }
+
+    // The others are ranges of their first byte, then of their second...
+    for i in 0..self.bytes ? 0 : sorted.len() / 2 {
+      for piece in pieces(sorted[i * 2], sorted[i * 2 + 1]) {
+        self.p.at = to
+        for k in 0..piece.len() / 2 {
+          self.p.range(piece[k * 2], piece[k * 2 + 1], self.p.at)
+        }
+        self.p.either(at, self.p.at)
+        at = self.p.at
+      }
+    }
+
+    // No letter at all, as [!-\x7f] in bytes: a set that nothing is in.
+    if at < 0 {
+      self.p.set("nothing", bytes)
+      self.p.node(SET, self.p.at, to)
+      at = self.p.at
+    }
+    self.p.at = at
+  }
+
+  var fn star(self) {
+    let any = self.how.star_crosses_folders ? ANY : NO_SLASH
+    let empty = self.next.empty
+    self.p.many(any, self.next.mid)
+    let mid = self.p.at
+    self.next = Next(mid, mid, mid)
+    if self.how.hidden_by_name {
+      self.no_dot(mid)
+      self.p.either(empty, self.p.at)
+      self.next = Next(mid, self.p.at, self.p.at)
+    }
+  }
+
+  // Any number of whole folders, each with its `/`.
+  var fn folders(self) {
+    let to = self.next.first
+    let at = self.p.count()
+    if self.how.hidden_by_name {
+      self.p.node(SPLIT, at + 1, to)
+      self.no_dot(at + 2)
+      self.p.node(SPLIT, at + 3, at + 4)
+      self.p.node(SET, NO_SLASH, at + 2)
+      self.p.node(BYTE, 47, at)
+    } else {
+      self.p.node(SPLIT, at + 1, to)
+      self.p.node(SPLIT, at + 2, at + 3)
+      self.p.node(SET, ANY, at + 1)
+      self.p.node(BYTE, 47, to)
+    }
+    self.next = Next(at, at, at)
+  }
+
+  // Everything in a folder, however deep, but not the folder itself.
+  var fn inside(self) {
+    let to = self.next.mid
+    let at = self.p.count()
+    if self.how.hidden_by_name {
+      self.no_dot(at + 1)
+      self.p.node(SPLIT, at + 2, at + 3)
+      self.p.node(SET, NO_SLASH, at + 1)
+      self.p.node(SPLIT, at + 4, to)
+      self.p.node(BYTE, 47, at)
+    } else {
+      self.p.node(SET, ANY, at + 1)
+      self.p.node(SPLIT, at + 2, to)
+      self.p.node(SET, ANY, at + 1)
+    }
+    self.next = Next(at, at, at)
+  }
+
+  var fn everything(self) {
+    self.p.many(ANY, self.next.mid)
+    self.next = Next(self.p.at, self.p.at, self.p.at)
+  }
+
+  // A byte that is neither a `/` nor a dot, then `to`.
+  private var fn no_dot(self, to: Int) {
+    var bytes: List[Int] = List.filled(256, 1)
+    bytes[46] = 0
+    bytes[47] = 0
+    self.p.set("no dot", bytes)
+    self.p.node(SET, self.p.at, to)
+  }
+
+  var fn either(self, ways: List[List[Part]]) {
+    let next = self.next
+    var mid = -1
+    var first = -1
+    var empty = -1
+    for way in ways {
+      self.next = next
+      self.sequence(way)
+      let same = self.next.first == self.next.mid and self.next.empty == self.next.mid
+      self.p.either(mid, self.next.mid)
+      mid = self.p.at
+      if not self.how.hidden_by_name and same {
+        first = mid
+        empty = mid
+        continue
+      }
+      self.p.either(first, self.next.first)
+      first = self.p.at
+      self.p.either(empty, self.next.empty)
+      empty = self.p.at
+    }
+    self.next = Next(mid, first, empty)
+  }
+}
+
+// One of many patterns that are looked for together.
+type Line {
+  id: Int
+  parts: List[Part]
+  how: Matching
+  folder_only: Bool = false
+  bytes: Bool = false
+}
+
+// Adds a pattern to a graph; it starts at `at`.
+fn add(p: machine.Program, line: Line) -> machine.Program {
+  var w = Writer(p, line.how, line.bytes, Next(-1, -1, -1))
+  w.p.node(DONE, line.id, line.folder_only ? 1 : 0)
+  w.next = Next(w.p.at, w.p.at, w.p.at)
+  w.sequence(line.parts)
+  w.p.at = w.next.first
+  w.p
+}
+
+// What the text of these parts always ends with, from its last dot: ".bx" for
+// `src/*.bx`. "" when that isn't known.
+fn ending(parts: List[Part]) -> String {
+  var codes: List[Int] = []
+  var i = parts.len()
+  while i > 0 {
+    i -= 1
+    let code = match parts[i] {
+      Letter(code) -> code
+      _ -> 0
+    }
+    if code == 0 or code == 47 or code >= 0x80 {
+      return ""
+    }
+    codes.push(code)
+    if code == 46 {
+      codes.reverse()
+      return String.from_bytes(codes) ?? ""
+    }
+  }
+  ""
+}
+
+let TRIES = 40
+
+/*
+  The machines for all these patterns: one when it can be, so that a text is
+  read only once. When its table would be larger than `most`, the patterns are
+  cut in two halves, and so on. A pattern that needs a larger table alone has none.
+  After too many tries the rest goes without: patterns can be made for that.
+*/
+fn machines(lines: List[Line], most: Int, most_tries: Int) -> List[Machine] {
+  var out: List[Machine] = []
+  var tries = most_tries
+  var open: List[List[Line]] = lines.len() > 0 ? [lines] : []
+  while open.len() > 0 {
+    let some_lines = open.pop() ?? []
+    var p = machine.program()
+    var start = -1
+    for line in some_lines {
+      p = add(p, line)
+      p.either(start, p.at)
+      start = p.at
+    }
+    let m = machine.machine(p, start, most)
+    let half = some_lines.len() / 2
+    if not m.has_table() and half > 0 and tries > 0 {
+      tries -= 1
+      open.push(some_lines.slice(half, some_lines.len()))
+      open.push(some_lines.slice(0, half))
+    } else {
+      out.push(m)
+    }
+  }
+  out
+}
+
+// ================================================================ ranges of letters
+
+// The bytes of a letter in UTF-8, the last one first.
+private fn backwards(code: Int) -> List[Int] {
+  if code < 0x80 {
+    return [code]
+  }
+  if code < 0x800 {
+    return [0x80 | (code & 63), 0xC0 | code >> 6]
+  }
+  if code < 0x10000 {
+    return [0x80 | (code & 63), 0x80 | (code >> 6 & 63), 0xE0 | code >> 12]
+  }
+  [0x80 | (code & 63), 0x80 | (code >> 6 & 63), 0x80 | (code >> 12 & 63), 0xF0 | code >> 18]
+}
+
+// Sorted, and those that touch made one.
+private fn joined(ranges: List[Int]) -> List[Int] {
+  var keys: List[Int] = []
+  for i in 0..ranges.len() / 2 {
+    keys.push(ranges[i * 2] << 21 | ranges[i * 2 + 1])
+  }
+  keys.sort()
+  var out: List[Int] = []
+  for k in keys {
+    let low = k >> 21
+    let high = k & 0x1FFFFF
+    let n = out.len()
+    if n > 0 and low <= out[n - 1] + 1 {
+      if high > out[n - 1] {
+        out[n - 1] = high
+      }
+    } else {
+      out.push(low)
+      out.push(high)
+    }
+  }
+  out
+}
+
+// Every letter that isn't in these ranges.
+private fn others(ranges: List[Int]) -> List[Int] {
+  var out: List[Int] = []
+  var from = 0
+  let sorted = joined(ranges)
+  for i in 0..sorted.len() / 2 {
+    if sorted[i * 2] > from {
+      out.push(from)
+      out.push(sorted[i * 2] - 1)
+    }
+    from = sorted[i * 2 + 1] + 1
+  }
+  if from <= LAST {
+    out.push(from)
+    out.push(LAST)
+  }
+  out
+}
+
+private fn without(ranges: List[Int], code: Int) -> List[Int] {
+  var out: List[Int] = []
+  for i in 0..ranges.len() / 2 {
+    let low = ranges[i * 2]
+    let high = ranges[i * 2 + 1]
+    if code < low or code > high {
+      out.push(low)
+      out.push(high)
+      continue
+    }
+    if low < code {
+      out.push(low)
+      out.push(code - 1)
+    }
+    if code < high {
+      out.push(code + 1)
+      out.push(high)
+    }
+  }
+  out
+}
+
+/*
+  The letters from `low` to `high` that take more than one byte, as pieces: each
+  is a range for every byte, the last byte first. é to ÿ is C3, then A9 to BF.
+*/
+private fn pieces(low: Int, high: Int) -> List[List[Int]] {
+  var out: List[List[Int]] = []
+  var open: List[Int] = [low < 0x80 ? 0x80 : low, high]
+  while open.len() > 0 {
+    let to = open.pop() ?? 0
+    let from = open.pop() ?? 0
+    if from > to {
+      continue
+    }
+
+    // Cut where the letters take a byte more, then where a byte in the middle
+    // changes, until each byte has a range of its own.
+    var cut = -1
+    for edge in [0x7FF, 0xFFFF] {
+      if cut < 0 and from <= edge and to > edge {
+        cut = edge
+      }
+    }
+    for shift in [6, 12, 18] {
+      let mask = (1 << shift) - 1
+      if cut < 0 and from >> shift != to >> shift {
+        if from & mask != 0 {
+          cut = from | mask
+        } else if to & mask != mask {
+          cut = (to >> shift << shift) - 1
+        }
+      }
+    }
+    if cut >= 0 {
+      open.push(from)
+      open.push(cut)
+      open.push(cut + 1)
+      open.push(to)
+      continue
+    }
+    let a = backwards(from)
+    let b = backwards(to)
+    var piece: List[Int] = []
+    for i in 0..a.len() {
+      piece.push(a[i])
+      piece.push(b[i])
+    }
+    out.push(piece)
+  }
+  out
+}

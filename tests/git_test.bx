@@ -1,0 +1,84 @@
+// tests/data/git.txt holds what `git check-ignore` answers about the paths of
+// random trees (tools/git/make.py makes it): the rules here answer the same.
+
+import fs
+import glob
+import json
+
+type Tree {
+  any_case: Bool
+  ignore: Map[String, String]
+  paths: List[List[String]]
+}
+
+// The letters U+0000 to U+00FF, as the bytes they stand for.
+fn raw(text: String) -> Bytes {
+  var out: List[Byte] = []
+  var i = 0
+  while i < text.len() {
+    let b = text.byte(i)
+    if b < 0x80 {
+      out.push(b)
+      i += 1
+    } else {
+      out.push((b & 3) << 6 | (text.byte(i + 1) & 63))
+      i += 2
+    }
+  }
+  out.to_bytes()
+}
+
+// The rules of each folder above a path, and what the first of its folders that
+// is ignored says, or else the path itself.
+fn answer(t: Tree, read: Map[String, glob.Rules], path: String) -> String {
+  let bytes = raw(path)
+  let folder = path.ends_with("/")
+  let end = folder ? bytes.len() - 1 : bytes.len()
+  var chain = [glob.Level("".to_bytes(), 0, read[""] ?? glob.rules(""))]
+  for i in 0..end + 1 {
+    if i < end and bytes.byte(i) != 47 {
+      continue
+    }
+    let part = bytes.slice(0, i)
+    match glob.verdict(chain, part, i < end or folder) {
+      some(v) -> if i == end or not v.rule.keeps {
+        return "{v.rule.keeps ? "!" : ""}{v.file.to_string() ?? "?"}:{v.rule.line}"
+      }
+      none -> {}
+    }
+    for source in t.ignore.keys() {
+      if raw(source) == part {
+        chain.push(glob.Level(source.to_bytes(), i + 1, read[source] ?? panic(source)))
+      }
+    }
+  }
+  ""
+}
+
+fn compare(table: Int) -> ! {
+  var asked = 0
+  for text in fs.read("tests/data/git.txt").trim().split("\n") {
+    let t: Tree = json.decode(text)
+    var read: Map[String, glob.Rules] = {}
+    for source in t.ignore.keys() {
+      read[source] = glob.rules_with(raw(t.ignore[source] ?? ""), glob.Reading(t.any_case, table))
+    }
+    for pair in t.paths {
+      asked += 1
+      let got = answer(t, read, pair[0])
+      if got != pair[1] {
+        dump(t.ignore)
+        assert_eq("{pair[0]} {got}", "{pair[0]} {pair[1]}")
+      }
+    }
+  }
+  assert(asked > 3_000)
+}
+
+fn test_the_rules_answer_as_git_does() -> ! {
+  compare(65_536)
+}
+
+fn test_and_without_tables_too() -> ! {
+  compare(0)
+}

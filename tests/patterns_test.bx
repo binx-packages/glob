@@ -1,0 +1,255 @@
+/*
+  What each sign of a pattern means, and patterns that somebody wrote to be slow.
+*/
+
+import glob
+import helping
+import math
+
+fn yes(pattern: String, path: String) -> ! {
+  assert(glob.matches(pattern, path), "{pattern} should match {path}")
+}
+
+fn no(pattern: String, path: String) -> ! {
+  assert(not glob.matches(pattern, path), "{pattern} should not match {path}")
+}
+
+fn test_star_and_question_mark() -> ! {
+  yes("*.bx", "main.bx")
+  yes("*.bx", ".bx")
+  no("*.bx", "src/main.bx")
+  no("*.bx", "main.bxx")
+  yes("a?c", "aéc")
+  no("a?c", "a/c")
+  no("a?c", "ac")
+  yes("", "")
+  no("", "a")
+}
+
+fn test_two_stars() -> ! {
+  yes("**/*.bx", "main.bx")
+  yes("**/*.bx", "a/b/main.bx")
+  yes("src/**/x", "src/x")
+  yes("src/**/x", "src/a/b/x")
+  no("src/**/x", "srcx")
+  yes("src/**", "src/a/b")
+
+  // What is in it, and not the folder itself: as globset, not as doublestar.
+  no("src/**", "src")
+  yes("**", "a/b/c")
+
+  // Not alone between two `/`: as one star.
+  yes("a**", "abc")
+  no("a**", "ab/c")
+  no("***/b", "a/a/b")
+  yes("***/b", "a/b")
+}
+
+fn test_sets() -> ! {
+  yes("[ab].txt", "a.txt")
+  no("[ab].txt", "c.txt")
+  yes("[!ab]", "c")
+  yes("[^ab]", "é")
+  no("[!ab]", "a")
+  no("[!ab]", "/")
+  yes("[a-cx-z]", "y")
+  yes("[]]", "]")
+  yes("[!]]", "a")
+  yes("[a-]", "-")
+  yes("[\\]]", "]")
+  yes("[à-ü]", "é")
+  no("[à-ü]", "z")
+}
+
+fn test_braces() -> ! {
+  yes("*.\{jpg,png\}", "a.png")
+  no("*.\{jpg,png\}", "a.gif")
+  yes("\{a,b/\{c,d\}\}", "b/d")
+  yes("a\{,b\}", "a")
+  yes("a\{,b\}", "ab")
+  yes("\{**/a,b\}", "x/y/a")
+  yes("\{a\}", "a")
+  yes("a\\\{b", "a\{b")
+}
+
+fn test_how_they_are_read() -> ! {
+  let caps = glob.Matching(any_case: true)
+  assert(glob.pattern_with("ReadMe*", caps).matches("README.md"))
+  assert(glob.pattern_with("É*", caps).matches("école"))
+  assert(glob.pattern_with("[a-c]Ж", caps).matches("Bж"))
+  assert(not glob.pattern("readme").matches("README"))
+
+  let far = glob.Matching(star_crosses_folders: true)
+  assert(glob.pattern_with("*.bx", far).matches("a/b/c.bx"))
+  assert(glob.pattern_with("a?b", far).matches("a/b"))
+  assert(glob.pattern_with("a[!x]b", far).matches("a/b"))
+
+  let shell = glob.Matching(hidden_by_name: true)
+  assert(not glob.pattern_with("*", shell).matches(".env"))
+  assert(glob.pattern_with(".*", shell).matches(".env"))
+  assert(not glob.pattern_with("**/*.yml", shell).matches(".github/a.yml"))
+  assert(not glob.pattern_with("**/*.yml", shell).matches("a/.b.yml"))
+  assert(glob.pattern_with("**/*.yml", shell).matches("a/b.yml"))
+  assert(not glob.pattern_with("?env", shell).matches(".env"))
+  assert(not glob.pattern_with("[!a]env", shell).matches(".env"))
+  assert(not glob.pattern_with("a/**", shell).matches("a/b/.c"))
+  assert(glob.pattern_with("a/**", shell).matches("a/b/c"))
+  assert(glob.pattern_with("a*", shell).matches("a.b"))
+  assert(not glob.pattern_with("*\{.a,b\}", shell).matches(".a"))
+
+  let plain = glob.Matching(braces: false, escapes: false)
+  assert(glob.pattern_with("\{a,b\}", plain).matches("\{a,b\}"))
+  assert(glob.pattern_with("a\\*", plain).matches("a\\bc"))
+}
+
+fn test_what_cannot_be_a_pattern() {
+  for text in ["[a", "a\{b", "a\}", "a\\", "[z-a]", "[", "[]", "[a-", "[a\\", "\{a,[\}", "[!", "[^]"] {
+    assert(helping.why(glob.pattern(text)) != "", text)
+  }
+  assert(helping.is_about(glob.pattern("[z-a]"), "[z-a]"))
+  assert(helping.is_about(glob.pattern_with("\{\{a\}\}", glob.Matching(deepest: 1)), "more than 1 braces"))
+  let long = glob.Matching(longest: 10)
+  assert(helping.why(glob.pattern_with("12345678901", long)) != "")
+  assert(helping.why(glob.patterns(["a", "["])) != "")
+}
+
+fn test_escape() -> ! {
+  for text in ["a*b?", "[x]", "\{a,b\}", "a\\b", "simple.txt", "é*"] {
+    let p = glob.pattern(glob.escape(text))
+    assert(p.matches(text), text)
+    assert_eq(p.plain_text(), text)
+    assert_eq(p.to_text(), glob.escape(text))
+    assert(not p.matches("{text}x"))
+  }
+  assert_eq(glob.pattern("a*").plain_text(), none)
+  let plain = glob.Matching(braces: false, escapes: false)
+  assert_eq(glob.pattern_with("\{a,b\}\\", plain).plain_text(), "\{a,b\}\\")
+}
+
+fn test_split() -> ! {
+  for c in [
+    ["src/app/**/*.bx", "src/app", "**/*.bx"],
+    ["*.bx", "", "*.bx"],
+    ["/*", "/", "*"],
+    ["/etc/*.conf", "/etc", "*.conf"],
+    ["a/\{b/c,d\}/e", "a", "\{b/c,d\}/e"],
+    ["a/b[c]/d", "a", "b[c]/d"],
+    ["a\\*/b?", "a*", "b?"],
+    ["src/main.bx", "src", "main.bx"],
+    ["a\\/*", "a", "*"],
+    ["\\/b*", "/", "b*"],
+    ["main.bx", "", "main.bx"],
+    ["", "", ""]
+  ] {
+    let s = glob.pattern(c[0]).split()
+    assert_eq([c[0], s.folder, s.rest], c)
+  }
+}
+
+fn test_many() -> ! {
+  let all = glob.patterns(["*.bx", "src/**", "*.\{md,txt\}", "src/*.bx"])
+  assert_eq(all.which("src/a.bx"), [1, 3])
+  assert_eq(all.which("a.md"), [2])
+  assert_eq(all.which("a.php"), [])
+  assert(all.matches("x.bx"))
+  assert(not all.matches("x/y.bx"))
+  assert(all.could_be_in("src"))
+  assert(not all.could_be_in("test"))
+  assert(glob.pattern("a/*/c").could_be_in("a/b"))
+  assert(not glob.pattern("a/*/c").could_be_in("b"))
+  assert(not glob.patterns([]).matches("a"))
+}
+
+// Many more than one table holds, and each still answers for itself.
+fn test_a_thousand() -> ! {
+  var texts: List[String] = []
+  for i in 0..1_000 {
+    texts.push("*{i}*/x{i}?\{a,b\}")
+  }
+  let all = glob.patterns(texts)
+  assert_eq(all.which("a7b/x7ca"), [7])
+  assert_eq(all.which("a1234b/x23ca"), [23])
+  assert_eq(all.which("nothing"), [])
+}
+
+// Too many for one table are kept apart by how they end, and answer as each does.
+fn test_many_that_end_alike() -> ! {
+  var texts: List[String] = ["docs/**", "*", "a.*", "*.tar.gz", "*.\{gz,js\}", ".js", "x[.]js", "*\\.js", "**/.js", "*."]
+  for i in 0..300 {
+    texts.push("src{i}/*{i}*/**/x?.\{js,css\}")
+    texts.push("lib{i}/**/*{i}?.js")
+    texts.push("*{i}.JS")
+  }
+  let paths = ["docs/a.js", "a.js", "a.tar.gz", ".js", "x.js", "q/.js", "a.", "src7/a7b/x1.js", "src7/a7b/c/x1.css", "lib12/a/912x.js", "299.JS", "299.js", "a", "", "docs/a", "a.b/c"]
+  for how in [glob.Matching(), glob.Matching(any_case: true), glob.Matching(star_crosses_folders: true)] {
+    let all = glob.patterns_with(texts, how)
+    var each: List[glob.Pattern] = []
+    for text in texts {
+      each.push(glob.pattern_with(text, how))
+    }
+    for path in paths {
+      var which: List[Int] = []
+      for i in 0..each.len() {
+        if each[i].matches(path) {
+          which.push(i)
+        }
+      }
+      assert_eq(all.which(path), which)
+      assert_eq(all.matches(path), which.len() > 0)
+    }
+    assert(all.could_be_in("src7"))
+  }
+}
+
+// Without a table, for patterns that would need one too large.
+fn test_without_a_table() -> ! {
+  let small = glob.Matching(table: 0)
+  let p = glob.pattern_with("**/a*b?[c-e]/\{x,yy\}", small)
+  assert(p.matches("q/w/a--bzd/yy"))
+  assert(not p.matches("q/w/a--bzf/yy"))
+  assert(p.could_be_in("q"))
+  let many = glob.patterns_with(["a*", "*b", "\{ab,c\}"], small)
+  assert_eq(many.which("ab"), [0, 1, 2])
+  assert(many.could_be_in("ab") == false)
+}
+
+fn test_slow_ones_are_quick() -> ! {
+  // A test may take 10 seconds, and these take a moment.
+  let a = "a".repeat(20_000)
+  assert(not glob.pattern("{"a*".repeat(200)}b").matches(a))
+  assert(not glob.pattern("{"**/".repeat(200)}b").matches("a/".repeat(10_000)))
+  assert(not glob.pattern("{"*a?".repeat(100)}b").matches(a))
+  assert(helping.why(glob.pattern("{"\{a,".repeat(3_000)}")) != "")
+  assert(helping.why(glob.pattern("\{a,b\}".repeat(400))) == "")
+  assert(helping.why(glob.pattern("{"[!a]*".repeat(400)}")) == "")
+}
+
+// Any text at all is a pattern or a failure, and a pattern can be asked anything.
+fn test_at_random() {
+  let signs = ["*", "**", "/", "?", "[", "]", "!", "^", "-", "\{", "\}", ",", "\\", "a", "b", "é", "."]
+  for _i in 0..5_000 {
+    var text = ""
+    for _k in 0..math.random_int(1, 14) {
+      text = "{text}{signs[math.random_int(0, signs.len() - 1)]}"
+    }
+    match glob.pattern(text) {
+      ok(p) -> {
+        let here = p.matches("a/b.é")
+        match glob.pattern_with(text, glob.Matching(table: 0)) {
+          ok(q) -> assert_eq(q.matches("a/b.é"), here)
+          err(e) -> assert(false, "{text}: {e.message}")
+        }
+
+        // The rest matches what is in the folder that is written out.
+        let split = p.split()
+        if here and split.folder == "a" {
+          assert(glob.matches(split.rest, "b.é") ?? false, "{text} {split.rest}")
+        }
+
+        // What matches is somewhere that the search would have looked.
+        assert(not here or p.could_be_in("a"), text)
+      }
+      err(e) -> assert(e.message.len() > 0)
+    }
+  }
+}

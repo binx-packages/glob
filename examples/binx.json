@@ -1,0 +1,6 @@
+{
+  "name": "glob_examples",
+  "dependencies": {
+    "glob": ".."
+  }
+}

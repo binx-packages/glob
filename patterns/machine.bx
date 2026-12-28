@@ -1,0 +1,610 @@
+/*
+  machine: finds out if a text matches a pattern, or which of many patterns.
+
+  A pattern becomes a small graph (`Program`): each node reads one byte and goes
+  on, or goes two ways at once. The graph is then made into a table (`build`):
+  one row for each set of nodes that can be active together, one column for each
+  kind of byte. Reading a text is then one step in the table for each byte,
+  however many patterns there are, about 1 ns each.
+
+  Some patterns would need a table of millions of rows (`*a??????????????????`).
+  When a table grows over its limit, the graph itself is followed (`follow`):
+  slower, but never more than the length of the text times that of the pattern.
+  There is no going back to try again, so no pattern can make it take forever.
+
+  Only numbers and lists of numbers here: LLVM compiles these functions.
+*/
+
+// ================================================================ the graph
+
+// What a node does. Each takes three numbers: what, a, b.
+let SPLIT = 0 // goes on at a and at b
+let BYTE = 1  // reads the byte a, goes on at b
+let SET = 2   // reads a byte of the set a, goes on at b
+let DONE = 3  // pattern number a matches; b is 1 when it's for folders only
+
+// The first two sets of every graph.
+let ANY = 0
+let NO_SLASH = 1
+
+type Program {
+  nodes: List[Int] = []
+  sets: List[Int] = [] // 256 numbers for each set: 1 when the byte is in it
+  known: Map[String, Int] = {}
+
+  // The node that the last call made: patterns are built from their end.
+  at: Int = 0
+
+  var fn start_sets(self) {
+    var any: List[Int] = List.filled(256, 1)
+    self.set("any", any)
+    any[47] = 0
+    self.set("no slash", any)
+  }
+
+  // Finds the set with this name, or adds it: its number goes to `at`.
+  var fn set(self, name: String, bytes: List[Int]) {
+    match self.known[name] {
+      some(n) -> self.at = n
+      none -> {
+        self.at = self.known.len()
+        self.known[name] = self.at
+        for b in bytes {
+          self.sets.push(b)
+        }
+      }
+    }
+  }
+
+  fn count(self) -> Int {
+    self.nodes.len() / 3
+  }
+
+  var fn node(self, what: Int, a: Int, b: Int) {
+    self.at = self.count()
+    self.nodes.push(what)
+    self.nodes.push(a)
+    self.nodes.push(b)
+  }
+
+  // Any number of bytes of a set, then `next`.
+  var fn many(self, set: Int, next: Int) {
+    let split = self.count()
+    self.node(SPLIT, split + 1, next)
+    self.node(SET, set, split)
+    self.at = split
+  }
+
+  // The bytes from `low` to `high`, then `next`.
+  var fn range(self, low: Int, high: Int, next: Int) {
+    if low == high {
+      self.node(BYTE, low, next)
+      return
+    }
+    let name = "{low}-{high}"
+    if not self.known.has(name) {
+      var bytes: List[Int] = List.filled(256, 0)
+      for b in low..high + 1 {
+        bytes[b] = 1
+      }
+      self.set(name, bytes)
+    }
+    self.node(SET, self.known[name] ?? ANY, next)
+  }
+
+  // Both ways, or the only one there is: -1 is none.
+  var fn either(self, a: Int, b: Int) {
+    if a < 0 or b < 0 {
+      self.at = a < 0 ? b : a
+    } else {
+      self.node(SPLIT, a, b)
+    }
+  }
+}
+
+fn program() -> Program {
+  var p = Program()
+  p.start_sets()
+  p
+}
+
+// ================================================================ the table
+
+/*
+  A table is one list:
+
+    0 to 255    the column of each byte, from 1
+    256 ...     the rows. In a row, column 0 says what it means to end there,
+                and the others where the next byte leads: the place of a row
+    then        for the rows where something matches: how many patterns, the
+                last one for a file, the last one for a folder (numbers from 1,
+                0 for none), and the number of each pattern
+
+  Column 0 is twice the place of that last part (0: nothing matches), plus 1
+  when more text could still match.
+*/
+let ROWS = 256
+
+// How much work a table may take, for each number it may have: a pattern made on
+// purpose has many nodes active at once.
+let WORK = 16
+
+// The table for a graph that starts at `start`, or an empty list when it would
+// have more than `most` numbers.
+fn build(nodes: List[Int], sets: List[Int], start: Int, most: Int) -> List[Int] {
+  let columns = columns_of(nodes, sets)
+  let width = columns[256] + 1
+
+  // One byte that stands for all those of its column.
+  var sample: List[Int] = List.filled(width, 0)
+  for b in 0..256 {
+    sample[columns[b]] = b
+  }
+
+  // The rows found: the nodes of row r are store[from[r]..from[r + 1]]. Rows
+  // whose nodes give the same `hash` are a chain that starts in `heads`.
+  var store: List[Int] = []
+  var from: List[Int] = [0]
+  var chain: List[Int] = []
+  var hashes: List[Int] = []
+  var heads: List[Int] = List.filled(1024, -1)
+  var used = 0
+
+  var mark: List[Int] = List.filled(nodes.len() / 3, 0)
+  var now = 0
+  var stack: List[Int] = List.filled(nodes.len() / 3 + 1, 0)
+  var next: List[Int] = []
+  var work = 0
+
+  // Row 0 is made as if a byte led to it; the others while the rows are read.
+  var row = -1
+  while row < from.len() - 1 {
+    for c in 1..width {
+      if row < 0 and c > 1 {
+        break
+      }
+      now += 1
+      let first = used
+      var hash = 0
+      let low = row < 0 ? 0 : from[row]
+      let high = row < 0 ? 1 : from[row + 1]
+      let byte = sample[c]
+      work += high - low
+      for i in low..high {
+        var go = -1
+        if row < 0 {
+          go = start
+        } else {
+          let n = store[i] * 3
+          if nodes[n] == BYTE {
+            if nodes[n + 1] == byte {
+              go = nodes[n + 2]
+            }
+          } else if nodes[n] == SET {
+            if sets[nodes[n + 1] * 256 + byte] == 1 {
+              go = nodes[n + 2]
+            }
+          }
+        }
+        if go < 0 or mark[go] == now {
+          continue
+        }
+
+        // Every node that `go` leads to without reading a byte.
+        mark[go] = now
+        stack[0] = go
+        var deep = 1
+        while deep > 0 {
+          deep -= 1
+          let n = stack[deep]
+          work += 1
+          if nodes[n * 3] == SPLIT {
+            let a = nodes[n * 3 + 1]
+            let b = nodes[n * 3 + 2]
+            if mark[b] != now {
+              mark[b] = now
+              stack[deep] = b
+              deep += 1
+            }
+            if mark[a] != now {
+              mark[a] = now
+              stack[deep] = a
+              deep += 1
+            }
+          } else {
+            if used < store.len() {
+              store[used] = n
+            } else {
+              store.push(n)
+            }
+            used += 1
+            hash = hash ^ ((n + 1) *% 0x1E3779B97F4A7C15)
+          }
+        }
+      }
+
+      // The same nodes as a row that is there already?
+      let place = (hash >> 20) & 1023
+      var known = heads[place]
+      while known >= 0 {
+        if hashes[known] == hash and from[known + 1] - from[known] == used - first {
+          var same = true
+          for i in from[known]..from[known + 1] {
+            same = same and mark[store[i]] == now
+          }
+          if same {
+            break
+          }
+        }
+        known = chain[known]
+      }
+      if known < 0 {
+        known = from.len() - 1
+        from.push(used)
+        hashes.push(hash)
+        chain.push(heads[place])
+        heads[place] = known
+      } else {
+        used = first
+      }
+      if row >= 0 {
+        next.push(known)
+      }
+      if from.len() * width > most or work > most * WORK {
+        return []
+      }
+    }
+    row += 1
+    if row == from.len() - 1 {
+      break
+    }
+  }
+
+  // Written as one list.
+  let rows = from.len() - 1
+  var out: List[Int] = []
+  for b in 0..256 {
+    out.push(columns[b])
+  }
+  for r in 0..rows {
+    out.push(0)
+    for c in 1..width {
+      out.push(ROWS + next[r * (width - 1) + c - 1] * width)
+    }
+  }
+  for r in 0..rows {
+    var more = 0
+    var count = 0
+    var file = 0
+    var folder = 0
+    let place = out.len()
+    for i in from[r]..from[r + 1] {
+      let n = store[i] * 3
+      if nodes[n] != DONE {
+        more = 1
+        continue
+      }
+      if count == 0 {
+        out.push(0)
+        out.push(0)
+        out.push(0)
+      }
+      let id = nodes[n + 1]
+      out.push(id)
+      count += 1
+      if id >= folder {
+        folder = id + 1
+      }
+      if nodes[n + 2] == 0 and id >= file {
+        file = id + 1
+      }
+    }
+    if count > 0 {
+      out[place] = count
+      out[place + 1] = file
+      out[place + 2] = folder
+      more += place * 2
+    }
+    out[ROWS + r * width] = more
+  }
+  out
+}
+
+// The column of each byte, from 1, and after them how many there are. Two bytes
+// share one when no node tells them apart.
+private fn columns_of(nodes: List[Int], sets: List[Int]) -> List[Int] {
+  var out: List[Int] = List.filled(257, 1)
+  var alone: List[Int] = List.filled(256, 0)
+  var used: List[Int] = List.filled(sets.len() / 256, 0)
+  var renamed: List[Int] = List.filled(1024, 0)
+  for n in 0..nodes.len() / 3 {
+    if nodes[n * 3] == BYTE {
+      alone[nodes[n * 3 + 1]] = 1
+    } else if nodes[n * 3] == SET {
+      used[nodes[n * 3 + 1]] = 1
+    }
+  }
+
+  // Each set cuts every column in two: the bytes in it, and the others.
+  for s in 0..used.len() {
+    if used[s] == 0 {
+      continue
+    }
+    for i in 0..1024 {
+      renamed[i] = 0
+    }
+    var count = 0
+    for b in 0..256 {
+      let old = out[b] * 2 + sets[s * 256 + b]
+      if renamed[old] == 0 {
+        count += 1
+        renamed[old] = count
+      }
+      out[b] = renamed[old]
+    }
+  }
+
+  // The bytes that a node asks for by themselves.
+  for i in 0..1024 {
+    renamed[i] = 0
+  }
+  var count = 0
+  for b in 0..256 {
+    if alone[b] == 1 {
+      count += 1
+      out[b] = count
+    } else {
+      if renamed[out[b]] == 0 {
+        count += 1
+        renamed[out[b]] = count
+      }
+      out[b] = renamed[out[b]]
+    }
+  }
+  out[256] = count
+  out
+}
+
+// Column 0 of the row where the text ends: see above.
+fn run(text: Bytes, from: Int, table: List[Int]) -> Int {
+  var s = ROWS
+  for i in from..text.len() {
+    s = table[s + table[text.byte(i)]]
+  }
+  table[s]
+}
+
+// The same for a text that is a String: turning it into Bytes takes about as long
+// as this.
+fn run_text(text: String, table: List[Int]) -> Int {
+  var s = ROWS
+  for i in 0..text.len() {
+    s = table[s + table[text.byte(i)]]
+  }
+  table[s]
+}
+
+// The last pattern for each folder on the way: one number for each `/` in the
+// text, as if it ended there. In one go, however many there are.
+fn run_folders(text: Bytes, table: List[Int]) -> List[Int] {
+  var out: List[Int] = []
+  var s = ROWS
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b == 47 {
+      let end = table[s] >> 1
+      out.push(end == 0 ? 0 : table[end + 2])
+    }
+    s = table[s + table[b]]
+  }
+  out
+}
+
+// The same for patterns of names: each part of the path is asked about alone.
+fn run_names(text: Bytes, table: List[Int]) -> List[Int] {
+  var out: List[Int] = []
+  var s = ROWS
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b == 47 {
+      let end = table[s] >> 1
+      out.push(end == 0 ? 0 : table[end + 2])
+      s = ROWS
+    } else {
+      s = table[s + table[b]]
+    }
+  }
+  out
+}
+
+// ================================================================ without a table
+
+// The same answer, from the graph: [1 when more text could match, how many
+// patterns match, the last for a file, the last for a folder, each number].
+// `folders`: as run_folders, but without the 0s at the end.
+fn follow(text: Bytes, from: Int, nodes: List[Int], sets: List[Int], start: Int, folders: Bool) -> List[Int] {
+  var out: List[Int] = folders ? [] : [0, 0, 0, 0]
+  let many = nodes.len() / 3
+  var mark: List[Int] = List.filled(many, -1)
+  var stack: List[Int] = List.filled(many + 1, 0)
+
+  // The active nodes, for this byte and for the next one.
+  var here: List[Int] = List.filled(many, 0)
+  var there: List[Int] = List.filled(many, 0)
+  var count = 0
+
+  for i in from..text.len() + 1 {
+    // `there` is filled from `here`: for the first byte, with the start.
+    var found = 0
+    let byte = i > from ? text.byte(i - 1) : 0
+    let turns = i > from ? count : 1
+    for k in 0..turns {
+      var go = -1
+      if i == from {
+        go = start
+      } else {
+        let n = here[k] * 3
+        if nodes[n] == BYTE {
+          if nodes[n + 1] == byte {
+            go = nodes[n + 2]
+          }
+        } else if nodes[n] == SET {
+          if sets[nodes[n + 1] * 256 + byte] == 1 {
+            go = nodes[n + 2]
+          }
+        }
+      }
+      if go < 0 or mark[go] == i {
+        continue
+      }
+      mark[go] = i
+      stack[0] = go
+      var deep = 1
+      while deep > 0 {
+        deep -= 1
+        let n = stack[deep]
+        if nodes[n * 3] == SPLIT {
+          let a = nodes[n * 3 + 1]
+          let b = nodes[n * 3 + 2]
+          if mark[b] != i {
+            mark[b] = i
+            stack[deep] = b
+            deep += 1
+          }
+          if mark[a] != i {
+            mark[a] = i
+            stack[deep] = a
+            deep += 1
+          }
+        } else {
+          there[found] = n
+          found += 1
+        }
+      }
+    }
+    for k in 0..found {
+      here[k] = there[k]
+    }
+    count = found
+    if count == 0 {
+      break
+    }
+    if folders and i < text.len() {
+      if text.byte(i) == 47 {
+        var last = 0
+        for k in 0..count {
+          let n = here[k] * 3
+          if nodes[n] == DONE and nodes[n + 1] >= last {
+            last = nodes[n + 1] + 1
+          }
+        }
+        out.push(last)
+      }
+    }
+  }
+  if folders {
+    return out
+  }
+
+  for k in 0..count {
+    let n = here[k] * 3
+    if nodes[n] != DONE {
+      out[0] = 1
+      continue
+    }
+    let id = nodes[n + 1]
+    out.push(id)
+    out[1] += 1
+    if id >= out[3] {
+      out[3] = id + 1
+    }
+    if nodes[n + 2] == 0 and id >= out[2] {
+      out[2] = id + 1
+    }
+  }
+  out
+}
+
+// ================================================================ Machine
+
+// A graph and its table, when it has one.
+type Machine {
+  private nodes: List[Int]
+  private sets: List[Int]
+  private start: Int
+  private table: List[Int]
+
+  fn has_table(self) -> Bool {
+    self.table.len() > 0
+  }
+
+  fn matches(self, text: String) -> Bool {
+    if self.has_table() {
+      return run_text(text, self.table) > 1
+    }
+    follow(text.to_bytes(), 0, self.nodes, self.sets, self.start, false)[1] > 0
+  }
+
+  // Whether something longer than `text` could match.
+  fn goes_on(self, text: Bytes, from: Int) -> Bool {
+    if self.has_table() {
+      return run(text, from, self.table) & 1 == 1
+    }
+    follow(text, from, self.nodes, self.sets, self.start, false)[0] == 1
+  }
+
+  // The highest number of a pattern that matches, plus 1; 0 for none.
+  fn last(self, text: Bytes, from: Int, folder: Bool) -> Int {
+    if self.has_table() {
+      let end = run(text, from, self.table) >> 1
+      if end == 0 {
+        return 0
+      }
+      return self.table[end + (folder ? 2 : 1)]
+    }
+    follow(text, from, self.nodes, self.sets, self.start, false)[folder ? 3 : 2]
+  }
+
+  // `last` for each folder above the text: one number for each `/` in it, or
+  // fewer when the rest is 0.
+  fn folders(self, text: Bytes) -> List[Int] {
+    if self.has_table() {
+      return run_folders(text, self.table)
+    }
+    follow(text, 0, self.nodes, self.sets, self.start, true)
+  }
+
+  // The same for patterns of names.
+  fn names(self, text: Bytes) -> List[Int] {
+    if self.has_table() {
+      return run_names(text, self.table)
+    }
+    var out: List[Int] = []
+    var from = 0
+    for i in 0..text.len() {
+      if text.byte(i) == 47 {
+        out.push(self.last(text.slice(from, i), 0, true))
+        from = i + 1
+      }
+    }
+    out
+  }
+
+  // The number of every pattern that matches, in no order.
+  fn all(self, text: Bytes, from: Int) -> List[Int] {
+    if self.has_table() {
+      let end = run(text, from, self.table) >> 1
+      if end == 0 {
+        return []
+      }
+      return self.table.slice(end + 3, end + 3 + self.table[end])
+    }
+    let found = follow(text, from, self.nodes, self.sets, self.start, false)
+    found.slice(4, found.len())
+  }
+}
+
+// `most` is how many numbers the table may have, of 8 bytes each.
+fn machine(p: Program, start: Int, most: Int) -> Machine {
+  Machine(p.nodes, p.sets, start, build(p.nodes, p.sets, start, most))
+}

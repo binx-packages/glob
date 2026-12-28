@@ -1,0 +1,35 @@
+/*
+  A bookshop in Montreal gets a list of paths from its website, which has no disk
+  here: what goes to which printer, and what isn't sent at all.
+
+    cd examples && binx run montreal.bx
+*/
+
+import glob
+
+let PATHS = [
+  "orders/2026-12/laval.pdf",
+  "orders/2026-12/longueuil.docx",
+  "orders/2026-12/draft/verdun.pdf",
+  "labels/mile-end.png",
+  "labels/large/plateau.jpg",
+  "till.log"
+]
+
+fn main() -> ! {
+  // What stays here, written as in a .gitignore
+  let private_ = glob.rules("*.log\ndraft/\n")
+
+  // One place in the list for each printer
+  let printers = ["the desk", "the label printer"]
+  let sorts = glob.patterns(["orders/**/*.\{pdf,docx\}", "labels/**/*.\{png,jpg\}"])
+
+  for path in PATHS {
+    match private_.why(path) {
+      some(rule) -> print("{path}: stays here (line {rule.line}, {rule.text})")
+      none -> for n in sorts.which(path) {
+        print("{path}: {printers[n]}")
+      }
+    }
+  }
+}

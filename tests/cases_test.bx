@@ -1,0 +1,33 @@
+/*
+  The letters that patterns know in both cases, beside those that Python's
+  Unicode tables have (tools/cases). The alphabets that the README names must be
+  whole; of the others, none may be wrong.
+*/
+
+import glob
+import fs
+
+fn test_letters() -> ! {
+  let how = glob.Matching(any_case: true)
+  var missing: List[String] = []
+  for line in fs.lines("tests/data/cases.txt") {
+    let pair = line.split(" ")
+    let there = glob.pattern_with(pair[0], how).matches(pair[1])
+    assert_eq(glob.pattern_with(pair[1], how).matches(pair[0]), there)
+    if not there {
+      missing.push(line)
+    }
+  }
+  assert_eq(missing.join(", "), "")
+}
+
+fn test_ranges_have_both_cases_too() -> ! {
+  let how = glob.Matching(any_case: true)
+  let p = glob.pattern_with("[b-dà-éș]", how)
+  for letter in ["b", "C", "D", "À", "É", "é", "Ș", "ș"] {
+    assert(p.matches(letter), letter)
+  }
+  for letter in ["a", "E", "Ê", "Ț"] {
+    assert(not p.matches(letter), letter)
+  }
+}
