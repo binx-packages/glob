@@ -1,6 +1,6 @@
 # glob
 
-Patterns for paths, like `src/**/*.bx`, and the rules of `.gitignore`, for [BinX](https://binx-lang.org). On text alone: it looks at no disk and asks for no permission. In PHP these are `fnmatch`, Laravel's `Str::is` and Symfony's `Glob`.
+Patterns for paths, like `src/**/*.bx`, and the rules of `.gitignore`, for [BinX](https://binx-lang.org). On text alone: it looks at no disk and asks for no permission.
 
 ```binx
 import glob
